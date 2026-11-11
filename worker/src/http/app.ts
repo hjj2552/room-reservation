@@ -41,6 +41,7 @@ const MAX_JSON_BODY_BYTES = 65_536;
 const safeMethods = new Set(["GET", "HEAD", "OPTIONS", "TRACE"]);
 
 type Variables = {
+  rateLimitActorKey: string;
   session: SessionRecord | null;
   adminUsername: string | null;
   jsonBodyBytes: Uint8Array | null;
@@ -172,6 +173,7 @@ export function createHttpApp(config: RuntimeConfig, dependencies: Dependencies)
     }
 
     await enforceRateLimit(context, "INGRESS", actorKey);
+    context.set("rateLimitActorKey", actorKey);
 
     // Only login accepts an explicitly prepared anonymous session. It never grants API access.
     const loginSession = context.req.method === "POST" && context.req.path === "/api/auth/admin/login"
@@ -250,6 +252,7 @@ export function createHttpApp(config: RuntimeConfig, dependencies: Dependencies)
     if (getCookie(context, SESSION_COOKIE)) {
       throw new HttpError(403, "INVALID_CSRF_TOKEN", "Invalid CSRF token.");
     }
+    await enforceRateLimit(context, "SESSION_CREATE", context.get("rateLimitActorKey"));
     const issued = await dependencies.sessions.issue();
     setSessionCookies(context, config, issued.sessionId, issued.csrfToken, issued.record.expiresAt);
     return context.json({ headerName: CSRF_HEADER, parameterName: "_csrf", token: issued.csrfToken });
@@ -259,6 +262,7 @@ export function createHttpApp(config: RuntimeConfig, dependencies: Dependencies)
     // Never set cookies here: a delayed/duplicate preparation must not replace a completed login.
     // These anonymous credentials are held only for the next login, which still verifies the password
     // and atomically consumes the session before issuing the authenticated cookies.
+    await enforceRateLimit(context, "SESSION_CREATE", context.get("rateLimitActorKey"));
     const issued = await dependencies.sessions.issue();
     context.header("Cache-Control", "no-store");
     return context.json({ sessionId: issued.sessionId, csrfToken: issued.csrfToken });

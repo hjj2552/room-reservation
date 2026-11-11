@@ -1,4 +1,4 @@
-export type RateLimitPolicy = "INGRESS" | "READ" | "WRITE";
+export type RateLimitPolicy = "INGRESS" | "READ" | "WRITE" | "SESSION_CREATE";
 
 export interface RateLimitRequest {
   policy: RateLimitPolicy;

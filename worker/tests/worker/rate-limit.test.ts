@@ -74,6 +74,48 @@ afterEach(() => {
 });
 
 describe("public API rate-limit contract", () => {
+  it("fails closed on session-creation limiter failure and applies it to authenticated callers too", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    for (const unavailable of [false, true]) {
+      const { app } = testApp({ adminSession: true, limiter: {
+        check: async ({ policy }) => {
+          if (policy !== "SESSION_CREATE") return { allowed: true };
+          if (unavailable) throw new Error("binding unavailable");
+          return { allowed: false };
+        },
+      } });
+      // The test session double deliberately has no issue(): neither path may reach issuance.
+      const response = await app.request("/api/auth/admin/login-session", {
+        headers: requestHeaders("203.0.113.10", `ROOM-SESSION=${VALID_SESSION}`),
+      });
+      expect(response.status).toBe(unavailable ? 503 : 429);
+      expect(response.headers.has("set-cookie")).toBe(false);
+    }
+    expect(error.mock.calls.flat().join(" ")).not.toContain(VALID_SESSION);
+  });
+
+  it.each([false, true])("limits anonymous session inserts before SQL (alternate endpoints: %s)", async alternate => {
+    const query = vi.fn(async (_sql: string) => ({ rows: [], rowCount: 0 }));
+    const database = { query, transaction: vi.fn() } as unknown as Database;
+    const app = createHttpApp(config, {
+      products: {} as ProductService, sessions: new SessionService(database, () => new Date()),
+      rateLimiter: new DeterministicRateLimiter(), resolveClientIp: headerClientIpResolver,
+      adminUsername: "testing-admin", adminPassword: "testing-password",
+    });
+    for (let index = 0; index < 24; index += 1) {
+      const path = alternate && index % 2 ? "/api/auth/admin/login-session" : "/api/auth/csrf";
+      expect((await app.request(path, { headers: requestHeaders() })).status).toBe(200);
+    }
+    expect(query.mock.calls.filter(([sql]) => sql.includes("INSERT INTO admin_sessions"))).toHaveLength(24);
+    query.mockClear();
+    for (const path of ["/api/auth/csrf", "/api/auth/admin/login-session"]) {
+      const denied = await app.request(path, { headers: requestHeaders() });
+      expect(denied.status).toBe(429);
+      expect(denied.headers.has("set-cookie")).toBe(false);
+    }
+    expect(query).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["READ", 120, "GET", false],
     ["WRITE", 24, "POST", false],
@@ -404,9 +446,12 @@ describe("Cloudflare rate-limit and direct client-IP adapters", () => {
       .resolves.toEqual({ allowed: true });
     await expect(limiter.check({ policy: "WRITE", actorKey: "write-actor" }))
       .resolves.toEqual({ allowed: false });
+    await expect(limiter.check({ policy: "SESSION_CREATE", actorKey: "write-actor" }))
+      .resolves.toEqual({ allowed: false });
     expect(ingress.limit).toHaveBeenCalledWith({ key: "ingress-actor" });
     expect(read.limit).toHaveBeenCalledWith({ key: "read-actor" });
     expect(write.limit).toHaveBeenCalledWith({ key: "write-actor" });
+    expect(write.limit).toHaveBeenCalledWith({ key: "session-create:write-actor" });
   });
 
   it("accepts only Cloudflare edge client IP and ignores spoofable forwarding headers", () => {
