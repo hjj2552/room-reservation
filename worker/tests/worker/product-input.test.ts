@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { normalizeDays } from "../../src/core/domain";
+import { normalizeDays, optionalString, optionalTrimmedString, parseInstant } from "../../src/core/domain";
 import {
   parseAdminReservation,
   parseAvailability,
@@ -14,6 +14,8 @@ import {
   parseRoomList,
   parseSaveRoom,
   parseSaveRoomOrder,
+  parseSaveTag,
+  parseTagList,
   parseUpdateSettings,
 } from "../../src/http/product-input";
 
@@ -55,6 +57,40 @@ function publicBody(overrides: Record<string, unknown> = {}) {
 }
 
 describe("typed HTTP product input", () => {
+  it.each(["applicantName", "applicantEmail", "purpose", "cancelPassword"])("rejects NUL in public %s", field => {
+    expect(() => parsePublicReservation(publicBody({ [field]: "testing-Aa1!\0@example.test" })))
+      .toThrowError(expect.objectContaining({ code: "VALIDATION_ERROR" }));
+  });
+
+  it("rejects NUL across shared text and search boundaries without stripping allowed characters", () => {
+    for (const parse of [parseRoomList, parseTagList, parseReservationList, parseHistoryList, parseRecurrenceList, parseReservationFilter]) {
+      expect(() => parse(new URLSearchParams({ keyword: "검색\0어" })))
+        .toThrowError(expect.objectContaining({ code: "VALIDATION_ERROR" }));
+      expect(parse(new URLSearchParams({ keyword: " 검색\n어 " })).keyword).toBe("검색\n어");
+    }
+    for (const parse of [optionalString, optionalTrimmedString]) {
+      expect(() => parse({ text: "내용\0" }, "text", 100)).toThrowError(expect.objectContaining({ code: "VALIDATION_ERROR" }));
+      expect(parse({ text: "내용\n줄" }, "text", 100)).toBe("내용\n줄");
+    }
+    expect(() => parseSaveTag({ name: "태그\0", color: "#123456" })).toThrow();
+    expect(() => parseAdminReservation({ ...publicBody(), status: "REQUESTED", memo: "메모\0" })).toThrow();
+  });
+
+  it.each([".000001", ".000000001", ".001", ".1"])("rejects nonzero reservation fraction %s before Date truncates it", fraction => {
+    for (const field of ["startAt", "endAt"]) {
+      const payload = publicBody({ [field]: `2026-08-03T10:00:00${fraction}+09:00` });
+      expect(() => parsePublicReservation(payload)).toThrowError(expect.objectContaining({ code: "INVALID_SLOT_UNIT" }));
+      expect(() => parseAvailability(new URLSearchParams(payload))).toThrowError(expect.objectContaining({ code: "INVALID_SLOT_UNIT" }));
+    }
+  });
+
+  it("accepts semantically zero reservation fractions and preserves precise generic query timestamps", () => {
+    for (const fraction of ["", ".0", ".000", ".000000000"]) {
+      expect(() => parsePublicReservation(publicBody({ startAt: `2026-08-03T01:00:00${fraction}Z` }))).not.toThrow();
+    }
+    expect(() => parseInstant("2026-08-03T23:59:59.999999+09:00")).not.toThrow();
+  });
+
   it("bounds timetable queries to one Seoul day or one room's seven days without pagination", () => {
     expect(parseReservationTimetable(new URLSearchParams({ view: "date", date: "2026-12-31", size: "1", page: "9" })))
       .toMatchObject({ from: "2026-12-31T00:00:00+09:00", to: "2026-12-31T23:59:59.999999+09:00" });

@@ -30,6 +30,8 @@ import {
   parseEnumParameter,
   parseAdminReservationInput,
   parseInstant,
+  parseReservationInstant,
+  rejectNul,
   parsePublicReservationInput,
   parseTime,
   parseUuid,
@@ -84,6 +86,7 @@ function pageQuery(params: URLSearchParams): PageQuery {
 function keyword(params: URLSearchParams): { keyword?: string | undefined; phoneKeyword?: string | undefined } {
   const raw = params.get("keyword")?.trim();
   if (!raw) return {};
+  rejectNul(raw, "keyword");
   const normalizedPhone = applicantPhonePattern.test(raw) && /[0-9]/.test(raw)
     ? normalizeApplicantPhoneDigits(raw)
     : undefined;
@@ -305,8 +308,8 @@ export function parseAvailability(params: URLSearchParams): AvailabilityQuery {
   const startAt = params.get("startAt");
   const endAt = params.get("endAt");
   if (!roomId || !startAt || !endAt) validation("roomId, startAt and endAt are required.");
-  parseInstant(startAt, "startAt");
-  parseInstant(endAt, "endAt");
+  parseReservationInstant(startAt, "startAt");
+  parseReservationInstant(endAt, "endAt");
   return { roomId: parseUuid(roomId, "roomId"), startAt, endAt };
 }
 

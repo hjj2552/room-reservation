@@ -3,6 +3,7 @@ import {
   normalizeDays,
   paged,
   parseInstant,
+  parseDate,
   serviceOffsetDateTime,
   type OperationSettings,
   type ReservationInput,
@@ -1020,18 +1021,20 @@ export class ProductService {
   }
 
   async getWeeklyReservations(roomId: string, weekStart: string) {
-    const room = await this.getPublicRoom(roomId);
+    parseDate(weekStart, "weekStart");
     const start = serviceOffsetDateTime(weekStart, "00:00");
     const endDate = new Date(`${weekStart}T00:00:00Z`);
     endDate.setUTCDate(endDate.getUTCDate() + 7);
+    const exclusiveEnd = parseDate(endDate.toISOString().slice(0, 10), "weekStart");
     const weekEnd = new Date(`${weekStart}T00:00:00Z`);
     weekEnd.setUTCDate(weekEnd.getUTCDate() + 6);
+    const room = await this.getPublicRoom(roomId);
     const result = await this.database.query(
       `${this.reservationSelect}
        WHERE r.room_id=$1 AND r.status IN ('REQUESTED','CONFIRMED')
          AND r.start_at < $3::timestamptz AND r.end_at > $2::timestamptz
        ORDER BY r.start_at ASC`,
-      [roomId, start, serviceOffsetDateTime(endDate.toISOString().slice(0, 10), "00:00")],
+      [roomId, start, serviceOffsetDateTime(exclusiveEnd, "00:00")],
     );
     return {
       room: { id: room.id, name: room.name, location: room.location },
