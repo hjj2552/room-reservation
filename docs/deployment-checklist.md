@@ -31,6 +31,57 @@ Worker environment configuration:
 
 API 요청은 신뢰 IP 확인 → INGRESS 제한 → 유효한 session 조회 → 비관리자 READ/WRITE 제한 → CSRF 검증 → body와 제품 처리 순서로 진행합니다.
 
+제한용 키는 IPv4 주소별, IPv6는 파싱·정규화한 상위 64비트별입니다. IPv4-mapped IPv6의 점 표기와 16진수 표기는 같은 IPv4 키로 환원합니다. 원본 IP 해석과 신뢰 헤더는 변경하지 않습니다.
+
+`/api/auth/csrf`와 `/api/auth/admin/login-session`은 실제 익명 세션 발급 직전에 `SESSION_CREATE` 제한을 함께 소비합니다. `PUBLIC_WRITE_RATE_LIMITER`의 기존 **24회/60초** 설정을 `session-create:` 접두어 키로 재사용하므로 일반 WRITE와는 별도 카운터이며 두 발급 경로 간에는 같은 카운터입니다. READ 120회/60초를 그대로 생성 허용량으로 사용하지 않고, DB를 변경하는 WRITE 수준으로 제한합니다. 정상 로그인은 보통 최초 익명 세션 1회, 응답 유실 복구에는 준비 세션 1회가 추가되며, 유효한 CSRF 재사용과 인증 세션 교체는 이 생성 한도를 소비하지 않습니다. 공유 IPv4/NAT 또는 IPv6 /64 사용자는 생성 예산을 공유합니다.
+
+이는 [Cloudflare Rate Limiting binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/)의 location-local·근사 제한입니다. 다른 네트워크·location의 합산 전역 상한이나 정확한 전체 세션 개수 상한이 아닙니다. 제한된 요청은 세션 INSERT와 발급 시 정리 쿼리 전에 429로 거부합니다. 세션은 발급 후 12시간에 만료되고 기존 만료 정리도 유지됩니다.
+
+## 관리자 자격 증명 교체와 인증 세션 폐기
+
+`ADMIN_USERNAME` / `ADMIN_PASSWORD` 교체는 **이후 로그인 검증**에만 적용됩니다. 기존 `admin_sessions.admin_username`이 있는 세션은 secret과 다시 대조하지 않으므로, username까지 바꿔도 로그아웃·만료·명시적 폐기 전까지 권한을 유지합니다. 침해 대응 등 즉시 폐기가 필요한 경우 아래 절차를 운영 담당자가 별도로 승인하고 수행합니다. 이 절차는 코드 배포나 migration에 자동으로 포함하지 않습니다.
+
+1. 승인된 유지보수 시간에 관리자 접근을 제한하고 진행 중 관리자 요청이 끝날 때까지 기다립니다. 이미 인증 검사를 통과해 실행 중인 요청을 세션 삭제만으로 취소할 수는 없습니다.
+2. 조직의 secret 저장소와 승인된 Cloudflare secret 교체 절차로 새 자격 증명을 적용합니다. 실제 값은 명령 인자·로그·문서에 쓰지 않습니다. 모든 트래픽이 새 자격 증명을 사용하는 버전으로 향하는지 확인합니다. 구 자격 증명을 받는 버전이 남아 있으면 폐기 후 재로그인이 가능하므로 먼저 해소합니다.
+3. 승인된 DB 관리 도구에서 **대상 운영 DB·역할을 비공개로 확인**한 뒤 아래 개수만 조회합니다. 연결 문자열, 세션 해시, CSRF 해시, 관리자 식별값은 출력하거나 내보내지 않습니다. 예상과 다른 대상/건수이면 중단합니다.
+
+   ```sql
+   SELECT count(*) AS authenticated_sessions
+   FROM admin_sessions WHERE admin_username IS NOT NULL;
+   SELECT count(*) AS anonymous_sessions
+   FROM admin_sessions WHERE admin_username IS NULL;
+   ```
+
+4. 해당 DB의 관리자 인증 세션 전체 폐기 승인을 확인한 뒤 다음을 실행합니다. 짧은 테이블 잠금으로 로그인 교체와 삭제가 서로 엇갈리는 것을 막습니다. 잠금 동안 익명 세션을 포함한 세션 조회·쓰기가 대기하므로 짧게 완료해야 합니다. lock/statement timeout이나 오류가 나면 `ROLLBACK`하고 원인을 확인하며 무조건 반복하지 않습니다.
+
+   ```sql
+   BEGIN;
+   SET LOCAL lock_timeout = '5s';
+   SET LOCAL statement_timeout = '30s';
+   LOCK TABLE admin_sessions IN ACCESS EXCLUSIVE MODE;
+   DELETE FROM admin_sessions WHERE admin_username IS NOT NULL;
+   SELECT count(*) AS remaining_authenticated_sessions
+   FROM admin_sessions WHERE admin_username IS NOT NULL;
+   -- 0건과 DELETE 건수를 확인하고 승인된 대상이 맞을 때만 COMMIT.
+   -- 예상과 다르거나 중단할 때는 COMMIT 대신 ROLLBACK.
+   COMMIT;
+   ```
+
+   `admin_username IS NULL`인 익명 세션과 예약·감사 이력은 삭제하지 않습니다. `TRUNCATE`, 조건 없는 DELETE, 만료 시각 연장, 기존 세션 복원은 사용하지 않습니다.
+5. 기존 관리자 브라우저의 `/api/auth/admin/me`가 401인지 확인합니다. 로그인 화면에서 새 자격 증명으로 정상 로그인하고 CSRF를 사용하는 정상 관리 작업과 로그아웃을 확인합니다. 무효 쿠키는 기존 로그인 복구 경로로 처리하므로 쿠키를 수동 삭제할 필요가 없습니다. 생성 제한에 걸렸다면 안내된 대기 시간을 지킨 뒤 다시 로그인합니다.
+6. 접근 제한을 해제하고 작업 시각·폐기 건수·검증 결과만 승인된 비공개 운영 기록에 남깁니다. 폐기된 세션은 되살리지 않습니다. 이번 보완 작업에서는 운영 secret 교체나 세션 삭제를 수행하지 않았습니다.
+
+## main 보호 확인 (2026-11-11)
+
+읽기 전용 GitHub API 조회에서 main의 branch protection은 `404 Branch not protected`, 적용 branch rules와 repository rulesets는 빈 목록이었습니다. 따라서 조회된 설정에는 PR 강제, 필수 CI 검사, 관리자/우회 주체에 대한 제한이 없습니다. 사용자별 직접 push 권한이나 조직의 별도 통제까지 조사한 결과는 아닙니다. 저장소 설정은 변경하지 않았습니다.
+
+운영 담당자의 후속 조치:
+
+- main에 PR을 필수로 하는 활성 보호/ruleset을 설정하고 필요한 승인 수를 정합니다.
+- 현재 workflow의 `Worker validation`과 `Frontend E2E against Worker`를 필수 성공 검사로 지정합니다. 후자는 `Frontend E2E shard 1/2`, `Frontend E2E shard 2/2` 및 Worker 검증이 모두 성공해야 성공하는 집계 검사입니다. 실패·취소·건너뜀을 성공으로 취급하지 않습니다.
+- 관리자도 보호 적용 대상에 포함하고 bypass actor 목록은 비우거나 승인된 비상 주체로 최소화합니다. 강제 push·브랜치 삭제 권한도 제한합니다.
+- `Production Cloudflare deploy`는 main push 이후 작업이므로 PR 필수 검사로 지정하지 않습니다. 기존 main CI/배포 게이트만으로 직접 push 전에 검토를 강제할 수는 없습니다.
+
 ## GitHub Actions secrets
 
 실제 값은 모두 Repository Secrets에 저장합니다.
