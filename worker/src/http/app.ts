@@ -1,4 +1,5 @@
 import { Hono, type Context, type MiddlewareHandler } from "hono";
+import { clientRateLimitKey } from "../core/client-ip";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import type { RuntimeConfig } from "../core/config";
 import { shouldRegisterCleanup } from "../core/config";
@@ -154,7 +155,8 @@ export function createHttpApp(config: RuntimeConfig, dependencies: Dependencies)
 
   app.use("/api/*", async (context, next) => {
     const clientIp = dependencies.resolveClientIp(context.req.raw);
-    if (!clientIp) {
+    const actorKey = clientIp ? clientRateLimitKey(clientIp) : null;
+    if (!actorKey) {
       console.error(JSON.stringify({
         event: "trusted_client_ip_unavailable",
         policy: "INGRESS",
@@ -169,7 +171,7 @@ export function createHttpApp(config: RuntimeConfig, dependencies: Dependencies)
       );
     }
 
-    await enforceRateLimit(context, "INGRESS", clientIp);
+    await enforceRateLimit(context, "INGRESS", actorKey);
 
     // Only login accepts an explicitly prepared anonymous session. It never grants API access.
     const loginSession = context.req.method === "POST" && context.req.path === "/api/auth/admin/login"
@@ -183,7 +185,7 @@ export function createHttpApp(config: RuntimeConfig, dependencies: Dependencies)
     context.set("adminUsername", session?.adminUsername ?? null);
     if (!session?.adminUsername) {
       const policy: RateLimitPolicy = context.req.method.toUpperCase() === "GET" ? "READ" : "WRITE";
-      await enforceRateLimit(context, policy, clientIp);
+      await enforceRateLimit(context, policy, actorKey);
     }
     if (!safeMethods.has(context.req.method.toUpperCase())) {
       if (loginSession !== undefined && (!session || session.adminUsername !== null)) {

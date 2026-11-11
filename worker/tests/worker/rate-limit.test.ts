@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseRuntimeConfig } from "../../src/core/config";
+import { clientRateLimitKey } from "../../src/core/client-ip";
 import type { RateLimiter, RateLimitPolicy } from "../../src/core/rate-limit";
 import { createOpaqueToken, isValidOpaqueToken } from "../../src/core/security";
 import { createHttpApp } from "../../src/http/app";
@@ -73,6 +74,29 @@ afterEach(() => {
 });
 
 describe("public API rate-limit contract", () => {
+  it.each([
+    ["READ", 120, "GET", false],
+    ["WRITE", 24, "POST", false],
+    ["INGRESS", 600, "GET", true],
+  ] as const)("shares the %s counter across changing addresses in one IPv6 /64", async (_policy, limit, method, adminSession) => {
+    const { app } = testApp({ adminSession });
+    const cookie = adminSession ? `ROOM-SESSION=${VALID_SESSION}` : undefined;
+    for (let index = 1; index <= limit; index += 1) {
+      const response = await app.request("/api/public/settings", {
+        method, headers: requestHeaders(`2001:db8:abcd:1234::${index.toString(16)}`, cookie),
+      });
+      expect(response.status).toBe(method === "GET" ? 200 : 403);
+    }
+    const response = await app.request("/api/public/settings", {
+      method, headers: requestHeaders("2001:0DB8:ABCD:1234:0000:0000:0001:0000", cookie),
+    });
+    expect(response.status).toBe(429);
+    const other = await app.request("/api/public/settings", {
+      method, headers: requestHeaders("2001:db8:abcd:1235::1", cookie),
+    });
+    expect(other.status).toBe(method === "GET" ? 200 : 403);
+  });
+
   it("allows GET 120 and rejects 121 for the same IP without a session lookup", async () => {
     const { app, productCalls, sessionCalls } = testApp();
     for (let index = 0; index < 120; index += 1) {
@@ -351,6 +375,23 @@ describe("public API rate-limit contract", () => {
 });
 
 describe("Cloudflare rate-limit and direct client-IP adapters", () => {
+  it("normalizes full IPv6 addresses without changing the resolved original address", () => {
+    for (const value of ["2001:DB8::1", "2001:0db8:0000:0:0:0:0:0001", "2001:db8:0:0:abcd::2"]) {
+      expect(clientRateLimitKey(value)).toBe("2001:0db8:0000:0000::/64");
+      expect(resolveCloudflareClientIp(new Request("https://worker.test", {
+        headers: { "CF-Connecting-IP": value },
+      }))).toBe(value);
+    }
+    expect(clientRateLimitKey("1:2:3:4:5:6:7:8")).toBe("0001:0002:0003:0004::/64");
+    expect(clientRateLimitKey("::")).toBe("0000:0000:0000:0000::/64");
+    for (const value of ["192.0.2.1", "::ffff:192.0.2.1", "0:0:0:0:0:FFFF:C000:0201"]) {
+      expect(clientRateLimitKey(value)).toBe("192.0.2.1");
+    }
+    for (const value of ["", "invalid", "192.168.01.1", "256.0.0.1", "1::2::3", "1:2:3:4:5:6:7", "1:2:3:4:5:6:7:8:9", "[::1]", "fe80::1%eth0", "::ffff:999.1.1.1", "::1/64"]) {
+      expect(clientRateLimitKey(value)).toBeNull();
+    }
+  });
+
   it("selects exactly the ingress, read, or write binding", async () => {
     const ingress = { limit: vi.fn(async () => ({ success: true })) };
     const read = { limit: vi.fn(async () => ({ success: true })) };
