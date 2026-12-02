@@ -1,7 +1,7 @@
 import { AdminPageTitle } from '../components/AdminPageTitle';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router';
+import { useNavigate, useSearchParams } from 'react-router';
 import type { ReservationTimetableFilters, ReservationStatus, RoomOrderItem } from '../../shared/api/types';
 import { ReservationDateTimetable } from '../../shared/components/ReservationDateTimetable';
 import { ReservationRoomTimetable } from '../../shared/components/ReservationRoomTimetable';
@@ -23,6 +23,7 @@ import {
   newRequestSelection,
   serviceDateInputValue,
   slotToReservationSelection,
+  toServiceDateTimeLocal,
 } from '../../shared/utils/reservationTime';
 import { optionalContact } from '../utils/optionalContact';
 
@@ -67,6 +68,7 @@ function activeRooms(rooms: RoomOrderItem[] = [], selectedRoomId: string) {
 }
 
 export function AdminTimetablePage() {
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const searchParamsRef = useRef(new URLSearchParams(searchParams));
   const [quickAddSelection, setQuickAddSelection] = useState<TimetableSlotSelection | null>(null);
@@ -90,6 +92,13 @@ export function AdminTimetablePage() {
   const keyword = searchParams.get('keyword') || '';
   const duplicateReservationId = searchParams.get('duplicateReservationId') || '';
   const duplicateReservation = useReservation(duplicateReservationId);
+  const [duplicateDraft, setDuplicateDraft] = useState<{ id: string; values: ReservationRequestValues }>();
+  const sourceDate = duplicateDraft?.values.startAt.slice(0, 10);
+  const rangeReady = !duplicateReservationId || (duplicateDraft?.id === duplicateReservationId && sourceDate !== undefined && (
+    viewMode === 'room'
+      ? selectedWeekStart === startOfWeekInputValue(sourceDate) && searchParams.get('roomViewRoomId') === duplicateDraft.values.roomId
+      : selectedDate === sourceDate
+  ));
 
   const dateTimetableFilters = useMemo<ReservationTimetableFilters>(
     () => ({
@@ -102,18 +111,21 @@ export function AdminTimetablePage() {
     }),
     [status, roomId, keyword, selectedDate],
   );
-  const dateTimetableReservations = useTimetableReservations(dateTimetableFilters, { enabled: viewMode === 'date' });
+  const dateTimetableReservations = useTimetableReservations(dateTimetableFilters, { enabled: rangeReady && viewMode === 'date' });
   const dateTimetableRooms = useMemo(() => activeRooms(rooms.data, roomId), [rooms.data, roomId]);
 
   const roomViewRooms = useMemo(() => enabledActiveRooms(rooms.data), [rooms.data]);
   const roomViewRoomIdParam = searchParams.get('roomViewRoomId') || '';
-  const selectedRoomViewRoomId = roomViewRooms.some((room) => room.id === roomViewRoomIdParam)
+  const sourceRoom = duplicateReservationId ? duplicateReservation.data?.room : undefined;
+  const unavailableSourceRoom = rooms.isSuccess && sourceRoom && !roomViewRooms.some(room => room.id === sourceRoom.id)
+    ? sourceRoom : undefined;
+  const selectedRoomViewRoomId = (unavailableSourceRoom?.id === roomViewRoomIdParam || roomViewRooms.some((room) => room.id === roomViewRoomIdParam))
     ? roomViewRoomIdParam
     : roomViewRooms[0]?.id || '';
   const selectedRoomViewRoom = roomViewRooms.find((room) => room.id === selectedRoomViewRoomId);
 
   useEffect(() => {
-    if (!rooms.isSuccess) return;
+    if (!rooms.isSuccess || !rangeReady) return;
 
     const activeRoomIds = new Set(roomViewRooms.map((room) => room.id));
     const next = new URLSearchParams(searchParamsRef.current);
@@ -123,7 +135,7 @@ export function AdminTimetablePage() {
       next.delete('roomId');
       changed = true;
     }
-    if (roomViewRoomIdParam && !activeRoomIds.has(roomViewRoomIdParam)) {
+    if (roomViewRoomIdParam && roomViewRoomIdParam !== unavailableSourceRoom?.id && !activeRoomIds.has(roomViewRoomIdParam)) {
       if (roomViewRooms[0]) next.set('roomViewRoomId', roomViewRooms[0].id);
       else next.delete('roomViewRoomId');
       changed = true;
@@ -132,7 +144,7 @@ export function AdminTimetablePage() {
 
     searchParamsRef.current = next;
     setSearchParams(next, { replace: true });
-  }, [roomId, roomViewRoomIdParam, roomViewRooms, rooms.isSuccess, setSearchParams]);
+  }, [roomId, roomViewRoomIdParam, roomViewRooms, rooms.isSuccess, setSearchParams, rangeReady, unavailableSourceRoom?.id]);
 
   const roomTimetableFilters = useMemo<ReservationTimetableFilters>(
     () => ({
@@ -146,17 +158,8 @@ export function AdminTimetablePage() {
     [status, selectedRoomViewRoomId, keyword, selectedWeekStart],
   );
   const roomTimetableReservations = useTimetableReservations(roomTimetableFilters, {
-    enabled: viewMode === 'room' && Boolean(selectedRoomViewRoomId),
+    enabled: rangeReady && viewMode === 'room' && Boolean(selectedRoomViewRoom),
   });
-  const duplicateQuickAddInitialValues = useMemo(() => {
-    if (!duplicateReservationId || !quickAddSelection || !duplicateReservation.data) {
-      return undefined;
-    }
-    return duplicateReservationRequestValues(
-      initialReservationRequestValues(quickAddSelection, 'admin'),
-      duplicateReservation.data,
-    );
-  }, [duplicateReservation.data, duplicateReservationId, quickAddSelection]);
 
   useEffect(() => {
     if (!highlightedReservationId) return;
@@ -167,6 +170,7 @@ export function AdminTimetablePage() {
   useEffect(() => {
     if (!duplicateReservationId) {
       duplicateQuickAddAppliedRef.current = null;
+      setDuplicateDraft(undefined);
       return;
     }
     if (duplicateQuickAddAppliedRef.current === duplicateReservationId) {
@@ -176,11 +180,31 @@ export function AdminTimetablePage() {
       return;
     }
 
-    const nextSelection = newRequestSelection(settings.data);
-    setQuickAddSelection(nextSelection.selection);
+    const source = duplicateReservation.data;
+    const startAt = toServiceDateTimeLocal(source.startAt);
+    const date = startAt.slice(0, 10);
+    const selection: TimetableSlotSelection = {
+      source: 'toolbar', roomId: source.room.id, date, startAt, endAt: toServiceDateTimeLocal(source.endAt),
+    };
+    const next = new URLSearchParams(searchParamsRef.current);
+    if (viewMode === 'room') {
+      next.set('roomViewRoomId', source.room.id);
+      next.set('weekStart', startOfWeekInputValue(date));
+    } else {
+      next.set('date', date);
+    }
+    setSearchParams(next, { replace: true });
+    setDuplicateDraft({ id: source.id, values: duplicateReservationRequestValues(
+      initialReservationRequestValues(selection, 'admin'), source,
+    ) });
+    setQuickAddSelection(selection);
     setQuickAddUnavailableMessage(undefined);
     duplicateQuickAddAppliedRef.current = duplicateReservationId;
-  }, [duplicateReservation.data, duplicateReservationId, settings.data]);
+  }, [duplicateReservation.data, duplicateReservationId, settings.data, setSearchParams, viewMode]);
+
+  function openReservation(reservation: { id: string }) {
+    navigate(`/admin/reservations/${reservation.id}`, { state: { timetableView: viewMode } });
+  }
 
   function updateSearchParams(updater: (next: URLSearchParams) => void) {
     const next = new URLSearchParams(searchParamsRef.current);
@@ -300,6 +324,8 @@ export function AdminTimetablePage() {
         ))}
       </div>
 
+      {duplicateReservation.isLoading ? <LoadingState /> : null}
+      {duplicateReservation.isError ? <ErrorState error={duplicateReservation.error} /> : null}
       {viewMode === 'date' ? (
         <section className="panel timetable-panel" aria-labelledby="date-timetable-title">
           <div className="panel-header">
@@ -339,10 +365,11 @@ export function AdminTimetablePage() {
           {rooms.isError ? <ErrorState error={rooms.error} /> : null}
           {settings.isError ? <ErrorState error={settings.error} /> : null}
           {dateTimetableReservations.isError ? <ErrorState error={dateTimetableReservations.error} /> : null}
-          {rooms.isSuccess && settings.isSuccess && dateTimetableReservations.isSuccess ? (
+          {rangeReady && rooms.isSuccess && settings.isSuccess && dateTimetableReservations.isSuccess ? (
             <ReservationDateTimetable
               rooms={dateTimetableRooms}
               reservations={dateTimetableReservations.data}
+              onReservationClick={openReservation}
               selectedDate={selectedDate}
               openTime={settings.data.openTime}
               closeTime={settings.data.closeTime}
@@ -371,6 +398,7 @@ export function AdminTimetablePage() {
                   onChange={(event) => setRoomViewRoomId(event.target.value)}
                   data-testid="timetable-room-select"
                 >
+                    {unavailableSourceRoom && <option disabled value={unavailableSourceRoom.id}>{unavailableSourceRoom.name}</option>}
                   {roomViewRooms.map((room) => (
                     <option key={room.id} value={room.id}>
                       {room.name}
@@ -414,11 +442,12 @@ export function AdminTimetablePage() {
           {rooms.isError ? <ErrorState error={rooms.error} /> : null}
           {settings.isError ? <ErrorState error={settings.error} /> : null}
           {roomTimetableReservations.isError ? <ErrorState error={roomTimetableReservations.error} /> : null}
-          {rooms.data && roomViewRooms.length === 0 ? <EmptyState message="표시할 활성 공간이 없습니다." /> : null}
-          {rooms.isSuccess && settings.isSuccess && selectedRoomViewRoom && roomTimetableReservations.isSuccess ? (
+          {rooms.data && !selectedRoomViewRoom ? <EmptyState message="표시할 활성 공간이 없습니다." /> : null}
+          {rangeReady && rooms.isSuccess && settings.isSuccess && selectedRoomViewRoom && roomTimetableReservations.isSuccess ? (
             <ReservationRoomTimetable
               room={selectedRoomViewRoom}
               reservations={roomTimetableReservations.data}
+              onReservationClick={openReservation}
               weekStart={selectedWeekStart}
               openTime={settings.data.openTime}
               closeTime={settings.data.closeTime}
@@ -436,14 +465,14 @@ export function AdminTimetablePage() {
       {quickAddSelection ? (
         <ReservationRequestPanel
           variant="admin"
-          rooms={roomViewRooms}
+          rooms={unavailableSourceRoom ? [...roomViewRooms, { ...unavailableSourceRoom, disabled: true }] : roomViewRooms}
           selection={quickAddSelection}
           openTime={settings.data?.openTime || '09:00'}
           closeTime={settings.data?.closeTime || '18:00'}
           minReservationMinutes={settings.data?.minReservationMinutes || 30}
           maxReservationMinutes={settings.data?.maxReservationMinutes || 240}
           unavailableMessage={quickAddUnavailableMessage}
-          initialValues={duplicateQuickAddInitialValues}
+          initialValues={duplicateReservationId ? duplicateDraft?.values : undefined}
           onClose={handleQuickAddClose}
           onSubmit={handleReservationRequest}
           submitError={createReservation.error}

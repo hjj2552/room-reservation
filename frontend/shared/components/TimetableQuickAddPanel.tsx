@@ -33,6 +33,7 @@ export interface ReservationRequestValues {
 interface RequestRoom {
   id: string;
   name: string;
+  disabled?: boolean;
 }
 
 interface ReservationRequestPanelProps {
@@ -296,7 +297,7 @@ export function ReservationRequestPanel({
           >
             <option value="">선택</option>
             {rooms.map((room) => (
-              <option key={room.id} value={room.id}>
+              <option key={room.id} value={room.id} disabled={room.disabled}>
                 {room.name}
               </option>
             ))}
