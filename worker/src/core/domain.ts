@@ -62,6 +62,10 @@ export function requireObject(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+export function rejectNul(value: string, field: string): void {
+  if (value.includes("\0")) validation("must not contain NUL characters", field);
+}
+
 export function requireString(
   object: Record<string, unknown>,
   field: string,
@@ -71,6 +75,7 @@ export function requireString(
   if (typeof value !== "string" || (!options.allowBlank && value.trim().length === 0)) {
     validation("must not be blank", field);
   }
+  rejectNul(value, field);
   if (options.max !== undefined && value.length > options.max) validation(`size must be between 0 and ${options.max}`, field);
   return value;
 }
@@ -83,6 +88,7 @@ export function optionalString(
   const value = object[field];
   if (value === undefined || value === null || value === "") return null;
   if (typeof value !== "string") validation("must be a string", field);
+  rejectNul(value, field);
   if (max !== undefined && value.length > max) validation(`size must be between 0 and ${max}`, field);
   return value;
 }
@@ -164,6 +170,7 @@ export function optionalTrimmedString(
   const value = object[field];
   if (value === undefined || value === null) return null;
   if (typeof value !== "string") validation("must be a string", field);
+  rejectNul(value, field);
   const normalized = value.trim();
   if (!normalized) return null;
   if (normalized.length > max) validation(`size must be between 0 and ${max}`, field);
@@ -207,8 +214,8 @@ function parseReservationFields(object: Record<string, unknown>) {
     startAt: requireString(object, "startAt"),
     endAt: requireString(object, "endAt"),
   };
-  parseInstant(input.startAt, "startAt");
-  parseInstant(input.endAt, "endAt");
+  parseReservationInstant(input.startAt, "startAt");
+  parseReservationInstant(input.endAt, "endAt");
   return input;
 }
 
@@ -262,6 +269,17 @@ export function parseInstant(value: string, field = "dateTime"): Date {
   return parsed;
 }
 
+export function parseReservationInstant(value: string, field: string): Date {
+  const parsed = parseInstant(value, field);
+  // Date truncates sub-millisecond digits while PostgreSQL retains microseconds.
+  // Inspect the original fraction, allowing equivalent all-zero representations.
+  const fraction = instantPattern.exec(value)![7];
+  if (parsed.getUTCSeconds() !== 0 || (fraction !== undefined && /[1-9]/.test(fraction))) {
+    policy("INVALID_SLOT_UNIT", "Reservation start and end times must not include seconds or fractional seconds.");
+  }
+  return parsed;
+}
+
 function serviceParts(value: Date): Record<string, string> {
   const result: Record<string, string> = {};
   for (const part of new Intl.DateTimeFormat("en-CA", {
@@ -288,8 +306,8 @@ export function validateReservationPolicy(
   now: Date,
 ): void {
   if (!roomUsable) policy("ROOM_DISABLED", "This room is not available.");
-  const start = parseInstant(input.startAt, "startAt");
-  const end = parseInstant(input.endAt, "endAt");
+  const start = parseReservationInstant(input.startAt, "startAt");
+  const end = parseReservationInstant(input.endAt, "endAt");
   if (start.getTime() >= end.getTime()) policy("VALIDATION_ERROR", "Start time must be before end time.");
   if (context === "PUBLIC" && start.getTime() < now.getTime()) {
     policy("PAST_RESERVATION_TIME", "이미 지난 시간에는 예약할 수 없습니다. 예약 시간을 다시 확인해 주세요.");

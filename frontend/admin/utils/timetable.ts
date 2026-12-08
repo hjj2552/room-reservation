@@ -9,9 +9,10 @@ export function timetableReservationUrl({ startAt, roomId }: { startAt: string; 
   return `/admin/timetable?${params.toString()}`;
 }
 
-export function timetableDuplicateReservationUrl(reservationId: string) {
+export function timetableDuplicateReservationUrl(reservationId: string, roomView: boolean) {
   const params = new URLSearchParams({
     duplicateReservationId: reservationId,
+    ...(roomView ? { view: 'room' } : {}),
   });
   return `/admin/timetable?${params.toString()}`;
 }

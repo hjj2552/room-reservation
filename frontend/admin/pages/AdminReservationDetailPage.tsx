@@ -1,7 +1,7 @@
 import { AdminPageState, AdminPageTitle } from '../components/AdminPageTitle';
 import { CalendarDays, Check, Copy, PenLine, Trash2, X } from 'lucide-react';
 import { useRef, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router';
+import { Link, useLocation, useNavigate, useParams } from 'react-router';
 import type { ReservationHistory } from '../../shared/api/types';
 import { ApiError, errorMessage } from '../../shared/api/http';
 import { ReservationToast } from '../../shared/components/ReservationToast';
@@ -26,6 +26,7 @@ export function AdminReservationDetailPage() {
 }
 
 function ReservationDetail({ reservationId }: { reservationId: string }) {
+  const location = useLocation();
   const navigate = useNavigate();
   const reservation = useReservation(reservationId);
   const histories = useReservationHistories(reservationId, { enabled: Boolean(reservation.data) });
@@ -238,7 +239,7 @@ function ReservationDetail({ reservationId }: { reservationId: string }) {
                 <Link
                   className="secondary-button reservation-edit-action"
                   data-testid="reservation-duplicate-link"
-                  to={timetableDuplicateReservationUrl(detail.id)}
+                  to={timetableDuplicateReservationUrl(detail.id, location.state?.timetableView === 'room')}
                 >
                   <Copy size={16} aria-hidden="true" />
                   복제

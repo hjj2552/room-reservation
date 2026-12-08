@@ -5,7 +5,7 @@ import { createHttpApp } from "../../src/http/app";
 import { parseRuntimeConfig } from "../../src/core/config";
 import type { Database } from "../../src/infra/database";
 import { PgDatabase } from "./pg-database";
-import { allowAllRateLimiter, fixedClientIpResolver } from "../helpers/rate-limit";
+import { allowAllRateLimiter, fixedClientIpResolver, DeterministicRateLimiter, headerClientIpResolver } from "../helpers/rate-limit";
 
 const database = new PgDatabase(process.env.DATABASE_URL!);
 const username = `testing-session-${crypto.randomUUID()}`;
@@ -23,13 +23,79 @@ afterEach(async () => {
 });
 afterAll(() => database.close());
 
-function appWith(service = sessions) {
+function appWith(service = sessions, rateLimiter = allowAllRateLimiter, resolveClientIp: (request: Request) => string | null = fixedClientIpResolver) {
   return createHttpApp(parseRuntimeConfig({ APP_ENV: "test", E2E_CLEANUP_ENABLED: "false" }), {
     products: new ProductService(database, () => now), sessions: service,
-    rateLimiter: allowAllRateLimiter, resolveClientIp: fixedClientIpResolver,
+    rateLimiter, resolveClientIp,
     adminUsername: username, adminPassword: password,
   });
 }
+
+it("shares one creation budget across both endpoints and IPv6 addresses before INSERT, but reuses CSRF", async () => {
+  let issues = 0;
+  class TrackedSessionService extends SessionService {
+    override async issue() {
+      issues += 1;
+      const issued = await super.issue();
+      ownedHashes.push(issued.record.sessionIdHash);
+      return issued;
+    }
+  }
+  const tracked = new TrackedSessionService(database, () => now);
+  const app = appWith(tracked, new DeterministicRateLimiter(), headerClientIpResolver);
+  let reusable!: ReturnType<typeof cookies>;
+  let prepared!: { sessionId: string; csrfToken: string };
+  for (let index = 0; index < 24; index += 1) {
+    const response = await app.request(index % 2 ? "/api/auth/admin/login-session" : "/api/auth/csrf", {
+      headers: { "x-test-client-ip": `2001:db8:abcd:1::${(index + 1).toString(16)}` },
+    });
+    expect(response.status).toBe(200);
+    if (index === 0) reusable = cookies(response);
+    if (index === 23) prepared = await response.json() as typeof prepared;
+  }
+  const before = await database.query("SELECT count(*)::int AS count FROM admin_sessions WHERE session_id_hash=ANY($1::text[])", [ownedHashes]);
+  expect(before.rows[0]?.count).toBe(24);
+  for (const path of ["/api/auth/csrf", "/api/auth/admin/login-session"]) {
+    const denied = await app.request(path, { headers: { "x-test-client-ip": "2001:0DB8:abcd:0001::ffff" } });
+    expect(denied.status).toBe(429);
+    expect(denied.headers.has("set-cookie")).toBe(false);
+    expect(denied.headers.get("Retry-After")).toBe("60");
+  }
+  const after = await database.query("SELECT count(*)::int AS count FROM admin_sessions WHERE session_id_hash=ANY($1::text[])", [ownedHashes]);
+  expect(after.rows).toEqual(before.rows);
+  expect(issues).toBe(24);
+  const reused = await app.request("/api/auth/csrf", { headers: { ...headers(reusable), "x-test-client-ip": "2001:db8:abcd:1::99" } });
+  expect(reused.status).toBe(200);
+  expect(reused.headers.has("set-cookie")).toBe(false);
+  expect(issues).toBe(24);
+  const loggedIn = await app.request("/api/auth/admin/login", { method: "POST",
+    headers: { ...headers(reusable), "x-test-client-ip": "2001:db8:abcd:1::99",
+      "X-Login-Session": prepared.sessionId, "X-XSRF-TOKEN": prepared.csrfToken },
+    body: JSON.stringify({ username, password }),
+  });
+  expect(loggedIn.status).toBe(200);
+  expect(issues).toBe(24);
+});
+
+it("credential rotation alone leaves existing authentication valid; scoped revocation preserves anonymous sessions", async () => {
+  const old = await anonymous();
+  const authenticated = cookies(await login(appWith(), old));
+  const anonymousSession = await anonymous();
+  const rotatedApp = createHttpApp(parseRuntimeConfig({ APP_ENV: "test", E2E_CLEANUP_ENABLED: "false" }), {
+    products: new ProductService(database, () => now), sessions,
+    rateLimiter: allowAllRateLimiter, resolveClientIp: fixedClientIpResolver,
+    adminUsername: `${username}-rotated`, adminPassword: "testing-rotated-password",
+  });
+  expect((await rotatedApp.request("/api/auth/admin/me", { headers: headers(authenticated) })).status).toBe(200);
+  expect((await login(rotatedApp, anonymousSession)).status).toBe(401);
+  // Exercise the documented predicate, further scoped to this test's unique account.
+  await database.transaction(async client => {
+    await client.query("LOCK TABLE admin_sessions IN ACCESS EXCLUSIVE MODE");
+    await client.query("DELETE FROM admin_sessions WHERE admin_username IS NOT NULL AND admin_username=$1", [username]);
+  });
+  expect((await rotatedApp.request("/api/auth/admin/me", { headers: headers(authenticated) })).status).toBe(401);
+  expect((await sessions.find(anonymousSession.sessionId))?.adminUsername).toBeNull();
+});
 
 function cookies(response: Response) {
   const header = response.headers.get("set-cookie") || "";

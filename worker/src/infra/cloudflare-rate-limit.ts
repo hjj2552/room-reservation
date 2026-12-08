@@ -17,7 +17,9 @@ export class CloudflareRateLimiter implements RateLimiter {
       : request.policy === "READ"
         ? this.readBinding
         : this.writeBinding;
-    const outcome = await binding.limit({ key: request.actorKey });
+    // Reuse WRITE's 24/60s configuration with a separate, endpoint-independent budget.
+    const key = request.policy === "SESSION_CREATE" ? `session-create:${request.actorKey}` : request.actorKey;
+    const outcome = await binding.limit({ key });
     return { allowed: outcome.success };
   }
 }

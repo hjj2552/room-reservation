@@ -80,6 +80,8 @@ Worker는 `ADMIN_USERNAME`, `ADMIN_PASSWORD`가 없으면 요청 처리를 거�
 
 모든 API 요청에는 Cloudflare location-local INGRESS 제한이 적용되고, 비로그인 요청에는 READ/WRITE 제한이 추가로 적용됩니다. 이 제한은 abuse mitigation이며 전역 정밀 집계를 보장하지 않습니다. 로컬 adapter와 unit/E2E test는 외부 namespace를 호출하지 않습니다.
 
+제한 키는 IPv4 주소 또는 정규화한 IPv6 /64이며, IPv4-mapped IPv6는 해당 IPv4와 같은 키를 사용합니다. 익명 세션을 생성하는 두 엔드포인트는 별도 생성 카운터 24회/60초를 공유합니다. 유효한 CSRF 재사용에는 생성 한도를 소비하지 않습니다. 세션 만료·정리는 유지되지만 여러 네트워크를 합친 전역 생성량을 제한하는 기능은 아닙니다. 관리자 자격 증명 변경은 기존 인증 세션을 자동 폐기하지 않으므로 즉시 차단이 필요하면 [관리자 인증 세션 폐기 절차](deployment-checklist.md#관리자-자격-증명-교체와-인증-세션-폐기)를 따릅니다.
+
 세션 쿠키는 `SameSite=Lax`, `HttpOnly=true`를 사용합니다. UAT/production에서는 `Secure=true`이고 local/test의 HTTP 실행에서는 `Secure=false`입니다.
 
 시간대는 서비스 로직과 CSV 내보내기에서 `Asia/Seoul` 기준으로 처리합니다. 해외 사용자 또는 다른 시간대 운영은 별도 검토가 필요합니다.

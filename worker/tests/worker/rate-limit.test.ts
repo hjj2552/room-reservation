@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseRuntimeConfig } from "../../src/core/config";
+import { clientRateLimitKey } from "../../src/core/client-ip";
 import type { RateLimiter, RateLimitPolicy } from "../../src/core/rate-limit";
 import { createOpaqueToken, isValidOpaqueToken } from "../../src/core/security";
 import { createHttpApp } from "../../src/http/app";
@@ -73,6 +74,71 @@ afterEach(() => {
 });
 
 describe("public API rate-limit contract", () => {
+  it("fails closed on session-creation limiter failure and applies it to authenticated callers too", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    for (const unavailable of [false, true]) {
+      const { app } = testApp({ adminSession: true, limiter: {
+        check: async ({ policy }) => {
+          if (policy !== "SESSION_CREATE") return { allowed: true };
+          if (unavailable) throw new Error("binding unavailable");
+          return { allowed: false };
+        },
+      } });
+      // The test session double deliberately has no issue(): neither path may reach issuance.
+      const response = await app.request("/api/auth/admin/login-session", {
+        headers: requestHeaders("203.0.113.10", `ROOM-SESSION=${VALID_SESSION}`),
+      });
+      expect(response.status).toBe(unavailable ? 503 : 429);
+      expect(response.headers.has("set-cookie")).toBe(false);
+    }
+    expect(error.mock.calls.flat().join(" ")).not.toContain(VALID_SESSION);
+  });
+
+  it.each([false, true])("limits anonymous session inserts before SQL (alternate endpoints: %s)", async alternate => {
+    const query = vi.fn(async (_sql: string) => ({ rows: [], rowCount: 0 }));
+    const database = { query, transaction: vi.fn() } as unknown as Database;
+    const app = createHttpApp(config, {
+      products: {} as ProductService, sessions: new SessionService(database, () => new Date()),
+      rateLimiter: new DeterministicRateLimiter(), resolveClientIp: headerClientIpResolver,
+      adminUsername: "testing-admin", adminPassword: "testing-password",
+    });
+    for (let index = 0; index < 24; index += 1) {
+      const path = alternate && index % 2 ? "/api/auth/admin/login-session" : "/api/auth/csrf";
+      expect((await app.request(path, { headers: requestHeaders() })).status).toBe(200);
+    }
+    expect(query.mock.calls.filter(([sql]) => sql.includes("INSERT INTO admin_sessions"))).toHaveLength(24);
+    query.mockClear();
+    for (const path of ["/api/auth/csrf", "/api/auth/admin/login-session"]) {
+      const denied = await app.request(path, { headers: requestHeaders() });
+      expect(denied.status).toBe(429);
+      expect(denied.headers.has("set-cookie")).toBe(false);
+    }
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["READ", 120, "GET", false],
+    ["WRITE", 24, "POST", false],
+    ["INGRESS", 600, "GET", true],
+  ] as const)("shares the %s counter across changing addresses in one IPv6 /64", async (_policy, limit, method, adminSession) => {
+    const { app } = testApp({ adminSession });
+    const cookie = adminSession ? `ROOM-SESSION=${VALID_SESSION}` : undefined;
+    for (let index = 1; index <= limit; index += 1) {
+      const response = await app.request("/api/public/settings", {
+        method, headers: requestHeaders(`2001:db8:abcd:1234::${index.toString(16)}`, cookie),
+      });
+      expect(response.status).toBe(method === "GET" ? 200 : 403);
+    }
+    const response = await app.request("/api/public/settings", {
+      method, headers: requestHeaders("2001:0DB8:ABCD:1234:0000:0000:0001:0000", cookie),
+    });
+    expect(response.status).toBe(429);
+    const other = await app.request("/api/public/settings", {
+      method, headers: requestHeaders("2001:db8:abcd:1235::1", cookie),
+    });
+    expect(other.status).toBe(method === "GET" ? 200 : 403);
+  });
+
   it("allows GET 120 and rejects 121 for the same IP without a session lookup", async () => {
     const { app, productCalls, sessionCalls } = testApp();
     for (let index = 0; index < 120; index += 1) {
@@ -351,6 +417,23 @@ describe("public API rate-limit contract", () => {
 });
 
 describe("Cloudflare rate-limit and direct client-IP adapters", () => {
+  it("normalizes full IPv6 addresses without changing the resolved original address", () => {
+    for (const value of ["2001:DB8::1", "2001:0db8:0000:0:0:0:0:0001", "2001:db8:0:0:abcd::2"]) {
+      expect(clientRateLimitKey(value)).toBe("2001:0db8:0000:0000::/64");
+      expect(resolveCloudflareClientIp(new Request("https://worker.test", {
+        headers: { "CF-Connecting-IP": value },
+      }))).toBe(value);
+    }
+    expect(clientRateLimitKey("1:2:3:4:5:6:7:8")).toBe("0001:0002:0003:0004::/64");
+    expect(clientRateLimitKey("::")).toBe("0000:0000:0000:0000::/64");
+    for (const value of ["192.0.2.1", "::ffff:192.0.2.1", "0:0:0:0:0:FFFF:C000:0201"]) {
+      expect(clientRateLimitKey(value)).toBe("192.0.2.1");
+    }
+    for (const value of ["", "invalid", "192.168.01.1", "256.0.0.1", "1::2::3", "1:2:3:4:5:6:7", "1:2:3:4:5:6:7:8:9", "[::1]", "fe80::1%eth0", "::ffff:999.1.1.1", "::1/64"]) {
+      expect(clientRateLimitKey(value)).toBeNull();
+    }
+  });
+
   it("selects exactly the ingress, read, or write binding", async () => {
     const ingress = { limit: vi.fn(async () => ({ success: true })) };
     const read = { limit: vi.fn(async () => ({ success: true })) };
@@ -363,9 +446,12 @@ describe("Cloudflare rate-limit and direct client-IP adapters", () => {
       .resolves.toEqual({ allowed: true });
     await expect(limiter.check({ policy: "WRITE", actorKey: "write-actor" }))
       .resolves.toEqual({ allowed: false });
+    await expect(limiter.check({ policy: "SESSION_CREATE", actorKey: "write-actor" }))
+      .resolves.toEqual({ allowed: false });
     expect(ingress.limit).toHaveBeenCalledWith({ key: "ingress-actor" });
     expect(read.limit).toHaveBeenCalledWith({ key: "read-actor" });
     expect(write.limit).toHaveBeenCalledWith({ key: "write-actor" });
+    expect(write.limit).toHaveBeenCalledWith({ key: "session-create:write-actor" });
   });
 
   it("accepts only Cloudflare edge client IP and ignores spoofable forwarding headers", () => {

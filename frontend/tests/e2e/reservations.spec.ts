@@ -6,11 +6,10 @@ import {
   expectTestIdBelow,
   expectTestIdPairsOnSameRow,
   expectTestIdsInDomOrder,
-  getSettingsByApi,
   loginByApi,
   nextWeekdayReservationLocalInputs,
 } from './helpers';
-import { newRequestSelection } from '../../shared/utils/reservationTime';
+import { toServiceDateTimeLocal } from '../../shared/utils/reservationTime';
 
 async function expectFormControlsContained(container: Locator) {
   const metrics = await container.evaluate((element) => {
@@ -445,97 +444,166 @@ test('public form reservation edit does not offer applicant name visibility', as
   await expect(page.getByTestId('reservation-show-applicant-name-input')).toHaveCount(0);
 });
 
-test('reservation duplicate pre-fills fields and handles unavailable operating days', async ({ page, request, e2eData }) => {
-  await loginByApi(request);
-  const settings = await getSettingsByApi(request);
-  const room = await e2eData.createTestRoom('reservation-duplicate-room');
-  const tag = await e2eData.createTestTag('reservation-duplicate-series', { color: '#0f766e' });
-  const recurrence = await e2eData.createTestRecurringReservation(room.id, 'reservation-duplicate-source', {
-    tagId: tag.id,
+for (const view of ['date', 'room'] as const) {
+  test(`reservation duplicate keeps the source schedule from ${view} view`, async ({ page, request, e2eData }) => {
+    await loginByApi(request);
+    await page.clock.install();
+    const room = await e2eData.createTestRoom('reservation-duplicate-room');
+    const tag = await e2eData.createTestTag('reservation-duplicate-series', { color: '#0f766e' });
+    const recurrence = await e2eData.createTestRecurringReservation(room.id, 'reservation-duplicate-source', {
+      tagId: tag.id,
+    });
+    const recurrenceResponse = await request.get(`/api/admin/recurrences/${recurrence.recurrenceId}`);
+    expect(recurrenceResponse.ok(), await recurrenceResponse.text()).toBeTruthy();
+    const recurrenceDetail = await recurrenceResponse.json() as { reservations: Array<{ id: string }> };
+    const sourceReservationId = recurrenceDetail.reservations[0]?.id;
+    expect(sourceReservationId, JSON.stringify(recurrenceDetail)).toBeTruthy();
+    const sourceResponse = await request.get(`/api/admin/reservations/${sourceReservationId}`);
+    expect(sourceResponse.ok(), await sourceResponse.text()).toBeTruthy();
+    const source = await sourceResponse.json() as {
+      room: { id: string; name: string };
+      applicantName: string;
+      applicantEmail: string;
+      applicantPhone: string;
+      purpose: string;
+      status: string;
+      startAt: string;
+      endAt: string;
+    };
+    let duplicatedReservationId: string | undefined;
+    const start = toServiceDateTimeLocal(source.startAt);
+    const end = toServiceDateTimeLocal(source.endAt);
+    const date = start.slice(0, 10);
+    const monday = new Date(date + 'T00:00:00Z');
+    monday.setUTCDate(monday.getUTCDate() - (monday.getUTCDay() + 6) % 7);
+    const week = monday.toISOString().slice(0, 10);
+
+    async function expectDuplicateQuickAddPrefill() {
+      await expect(page.getByTestId('timetable-quick-add-panel')).toBeVisible();
+      await expect(page.getByTestId('quick-add-room-select')).toHaveValue(source.room.id);
+      await expect(page.getByTestId('quick-add-applicant-name-input')).toHaveValue(source.applicantName);
+      await expect(page.getByTestId('quick-add-email-input')).toHaveValue(source.applicantEmail);
+      await expect(page.getByTestId('quick-add-phone-input')).toHaveValue(source.applicantPhone);
+      await expect(page.getByTestId('quick-add-purpose-input')).toHaveValue(source.purpose);
+      await expect(page.getByTestId('quick-add-status-select')).toHaveValue(source.status);
+      await expect(page.getByTestId('quick-add-start-input-date')).toHaveValue(date);
+      await expect(page.getByTestId('quick-add-start-input')).toHaveValue(start.slice(11, 16));
+      await expect(page.getByTestId('quick-add-end-input')).toHaveValue(end.slice(11, 16));
+    }
+
+    if (view === 'date') {
+      // A direct detail link uses the ordinary date view.
+      await page.goto(`/admin/reservations/${sourceReservationId}`);
+      await page.getByTestId('reservation-duplicate-link').click();
+      await expectDuplicateQuickAddPrefill();
+      await expect(page.getByTestId('timetable-view-date')).toHaveAttribute('aria-selected', 'true');
+    }
+    const params = view === 'date' ? { date, roomId: room.id } : { weekStart: week, roomViewRoomId: room.id };
+    await page.goto(`/admin/timetable?view=${view}&${new URLSearchParams(Object.entries(params))}`);
+    const block = view === 'date' ? 'reservation-timetable-block' : 'reservation-room-timetable-block';
+    await page.getByTestId(block).filter({ hasText: source.purpose }).first().click();
+    await page.getByTestId('reservation-duplicate-link').click();
+    await expectDuplicateQuickAddPrefill();
+    // Reload clears the query cache so the displayed range must be fetched again.
+    const query = page.waitForRequest(req => {
+      const url = new URL(req.url());
+      return url.pathname === '/api/admin/timetable/reservations' && url.searchParams.get('view') === view;
+    });
+    await page.reload();
+    const range = new URL((await query).url()).searchParams;
+    expect(range.get('date')).toBe(view === 'date' ? date : week);
+    if (view === 'room') {
+      expect(range.get('roomId')).toBe(room.id);
+      await expect(page.getByTestId('timetable-room-select')).toHaveValue(room.id);
+    }
+    await expect(page.getByTestId(view === 'date' ? 'timetable-date-input' : 'timetable-week-input')).toHaveValue(view === 'date' ? date : week);
+    await expect(page.getByTestId(`timetable-view-${view}`)).toHaveAttribute('aria-selected', 'true');
+    await expectDuplicateQuickAddPrefill();
+
+    async function submitDuplicate() {
+      const responsePromise = page.waitForResponse((response) =>
+        response.url().includes('/api/admin/reservations') &&
+        response.request().method() === 'POST',
+      );
+      await page.getByTestId('quick-add-save-button').click();
+      return responsePromise;
+    }
+
+    const conflict = await submitDuplicate();
+    expect(conflict.status()).toBe(409);
+    expect(await conflict.json()).toMatchObject({ code: 'TIME_SLOT_CONFLICT' });
+    const targetRoomId = view === 'room' ? (await e2eData.createTestRoom('duplicate-target')).id : room.id;
+    if (view === 'room') {
+      await page.reload();
+      await expectDuplicateQuickAddPrefill();
+      await page.getByTestId('quick-add-room-select').selectOption(targetRoomId);
+    } else {
+      await page.getByTestId('quick-add-start-input').selectOption('15:00');
+      await page.getByTestId('quick-add-end-input').selectOption('16:00');
+    }
+    await page.getByTestId('quick-add-memo-input').fill('testing-duplicate-create');
+    const detailPath = `/api/admin/reservations/${sourceReservationId}`;
+    await page.route('**' + detailPath, async route => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: { ...await response.json(), purpose: 'testing-refetched-source' } });
+    });
+    await page.clock.fastForward(35_000);
+    const refreshed = page.waitForResponse(res => new URL(res.url()).pathname === detailPath);
+    await page.evaluate(() => { window.dispatchEvent(new Event('offline')); window.dispatchEvent(new Event('online')); });
+    await refreshed;
+    await expect(page.getByTestId('quick-add-memo-input')).toHaveValue('testing-duplicate-create');
+    const createResponse = await submitDuplicate();
+    const createResponseBody = await createResponse.text();
+    expect(createResponse.ok(), createResponseBody).toBeTruthy();
+
+    const duplicated = JSON.parse(createResponseBody) as {
+      id: string;
+      recurrenceId: string | null;
+      series: unknown | null;
+      recurrenceException: boolean;
+    };
+    duplicatedReservationId = duplicated.id;
+    e2eData.registerReservation(duplicatedReservationId);
+
+    const saved = await (await request.get(`/api/admin/reservations/${duplicated.id}`)).json();
+    expect(saved.room.id).toBe(targetRoomId);
+    expect(toServiceDateTimeLocal(saved.startAt)).toBe(view === 'date' ? date + 'T15:00' : start);
+    expect(toServiceDateTimeLocal(saved.endAt)).toBe(view === 'date' ? date + 'T16:00' : end);
+    expect(duplicated.id).not.toBe(sourceReservationId);
+    expect(duplicated.recurrenceId).toBeNull();
+    expect(duplicated.series).toBeNull();
+    expect(duplicated.recurrenceException).toBe(false);
+    await expect(page.getByTestId('timetable-quick-add-panel')).toBeHidden();
+    await expect(page.getByTestId(block).filter({ hasText: source.purpose }).first()).toBeVisible();
+
+    await page.goto(`/admin/reservations/${duplicatedReservationId}`);
+    await expect(page).toHaveURL(new RegExp(`/admin/reservations/${duplicatedReservationId}$`));
+    await expect(page.getByTestId('reservation-purpose')).toHaveText(source.purpose);
+    await expect(page.getByRole('heading', { name: '예약 상세', exact: true })).toBeVisible();
+
+    await page.goto(`/admin/reservations?keyword=${encodeURIComponent(source.purpose)}`);
+    await expect(page.getByTestId('reservations-table')).toContainText(source.purpose);
   });
-  const recurrenceResponse = await request.get(`/api/admin/recurrences/${recurrence.recurrenceId}`);
-  expect(recurrenceResponse.ok(), await recurrenceResponse.text()).toBeTruthy();
-  const recurrenceDetail = await recurrenceResponse.json() as { reservations: Array<{ id: string }> };
-  const sourceReservationId = recurrenceDetail.reservations[0]?.id;
-  expect(sourceReservationId, JSON.stringify(recurrenceDetail)).toBeTruthy();
-  const sourceResponse = await request.get(`/api/admin/reservations/${sourceReservationId}`);
-  expect(sourceResponse.ok(), await sourceResponse.text()).toBeTruthy();
-  const source = await sourceResponse.json() as {
-    room: { id: string; name: string };
-    applicantName: string;
-    applicantEmail: string;
-    applicantPhone: string;
-    purpose: string;
-    status: string;
-    startAt: string;
-    endAt: string;
-  };
-  let duplicatedReservationId: string | undefined;
-  const toolbarDefault = newRequestSelection(settings, new Date());
-  expect(toolbarDefault.unavailableMessage).toBeUndefined();
+}
 
-  async function expectDuplicateQuickAddPrefill() {
-    await expect(page.getByTestId('timetable-quick-add-panel')).toBeVisible();
-    await expect(page.getByTestId('quick-add-room-select')).toHaveValue(source.room.id);
-    await expect(page.getByTestId('quick-add-applicant-name-input')).toHaveValue(source.applicantName);
-    await expect(page.getByTestId('quick-add-email-input')).toHaveValue(source.applicantEmail);
-    await expect(page.getByTestId('quick-add-phone-input')).toHaveValue(source.applicantPhone);
-    await expect(page.getByTestId('quick-add-purpose-input')).toHaveValue(source.purpose);
-    await expect(page.getByTestId('quick-add-status-select')).toHaveValue(source.status);
-    await expect(page.getByTestId('quick-add-start-input-date')).toHaveValue(toolbarDefault.selection.date);
-    await expect(page.getByTestId('quick-add-start-input')).toHaveValue(toolbarDefault.selection.startAt.slice(11, 16));
-    await expect(page.getByTestId('quick-add-end-input')).toHaveValue(toolbarDefault.selection.endAt.slice(11, 16));
-    await expect(page.getByTestId('quick-add-start-input')).not.toHaveValue(source.startAt.slice(11, 16));
-    await expect(page.getByTestId('quick-add-end-input')).not.toHaveValue(source.endAt.slice(11, 16));
-  }
-
-  await page.goto(`/admin/reservations/${sourceReservationId}`);
-  await page.getByTestId('reservation-duplicate-link').click();
-
-  await expect(page).toHaveURL(new RegExp(`/admin/timetable\\?duplicateReservationId=${sourceReservationId}$`));
-  await expectDuplicateQuickAddPrefill();
-
-  await page.reload();
-  await expect(page).toHaveURL(new RegExp(`/admin/timetable\\?duplicateReservationId=${sourceReservationId}$`));
-  await expectDuplicateQuickAddPrefill();
-  await page.getByTestId('quick-add-memo-input').fill('testing-duplicate-create');
-
-  async function submitDuplicate() {
-    const responsePromise = page.waitForResponse((response) =>
-      response.url().includes('/api/admin/reservations') &&
-      response.request().method() === 'POST',
-    );
-    await page.getByTestId('quick-add-save-button').click();
-    return responsePromise;
-  }
-
-  const createResponse = await submitDuplicate();
-  const createResponseBody = await createResponse.text();
-  expect(createResponse.ok(), createResponseBody).toBeTruthy();
-
-  const duplicated = JSON.parse(createResponseBody) as {
-    id: string;
-    recurrenceId: string | null;
-    series: unknown | null;
-    recurrenceException: boolean;
-  };
-  duplicatedReservationId = duplicated.id;
-  e2eData.registerReservation(duplicatedReservationId);
-
-  expect(duplicated.recurrenceId).toBeNull();
-  expect(duplicated.series).toBeNull();
-  expect(duplicated.recurrenceException).toBe(false);
-  await expect(page.getByTestId('timetable-quick-add-panel')).toBeHidden();
-  await page.getByTestId('timetable-date-input').fill(toolbarDefault.selection.date);
-  await expect(page.getByTestId('reservation-date-timetable')).toContainText(source.purpose);
-
-  await page.goto(`/admin/reservations/${duplicatedReservationId}`);
-  await expect(page).toHaveURL(new RegExp(`/admin/reservations/${duplicatedReservationId}$`));
-  await expect(page.getByTestId('reservation-purpose')).toHaveText(source.purpose);
-  await expect(page.getByRole('heading', { name: '예약 상세', exact: true })).toBeVisible();
-
-  await page.goto(`/admin/reservations?keyword=${encodeURIComponent(source.purpose)}`);
-  await expect(page.getByTestId('reservations-table')).toContainText(source.purpose);
+test('reservation duplicate keeps historical times and an unavailable source room', async ({ page, e2eData }) => {
+  const room = await e2eData.createTestRoom('duplicate-historical');
+  const source = await e2eData.createTestReservation(room.id, 'duplicate-historical');
+  await e2eData.setTestRoomEnabled(room.id, false);
+  await page.route(`**/api/admin/reservations/${source.id}`, async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(),
+      startAt: '2020-12-31T16:05:00Z', endAt: '2020-12-31T16:35:00Z',
+    } });
+  });
+  await page.goto(`/admin/timetable?view=room&duplicateReservationId=${source.id}`);
+  await expect(page.getByTestId('quick-add-room-select')).toHaveValue(room.id);
+  await expect(page.getByTestId('quick-add-room-select').locator('option:checked')).toHaveJSProperty('disabled', true);
+  await expect(page.getByTestId('quick-add-start-input-date')).toHaveValue('2021-01-01');
+  await expect(page.getByTestId('quick-add-start-input')).toHaveValue('01:05');
+  await expect(page.getByTestId('quick-add-end-input')).toHaveValue('01:35');
+  await expect(page.getByTestId('timetable-room-select')).toHaveValue(room.id);
+  await expect(page.getByTestId('timetable-week-input')).toHaveValue('2020-12-28');
 });
 
 test('deleted reservation audit row is read-only and detail URL shows domain guidance', async ({ page, request, e2eData }) => {
