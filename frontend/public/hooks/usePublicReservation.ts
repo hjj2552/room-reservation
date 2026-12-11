@@ -47,7 +47,7 @@ export function useCreatePublicReservation() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (payload: PublicReservationPayload) => createPublicReservation(payload),
-    onSuccess: (_result, payload) => {
+    onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['public', 'weekly-reservations'] });
     },
   });

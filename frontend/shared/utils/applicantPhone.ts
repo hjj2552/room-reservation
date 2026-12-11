@@ -9,7 +9,3 @@ export function applicantPhoneError(value: string, required: boolean) {
   if (!/[0-9]/.test(value)) return '전화번호에 숫자를 입력해 주세요.';
   return undefined;
 }
-
-export function normalizeApplicantPhoneInput(value: string) {
-  return value.replaceAll('-', '').replaceAll(' ', '');
-}

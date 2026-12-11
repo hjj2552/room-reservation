@@ -43,7 +43,6 @@ import {
   requireString,
   requireUuid,
   type ConflictPolicy,
-  type ReservationSource,
   type ReservationStatus,
 } from "../core/domain";
 import { validation } from "../core/errors";

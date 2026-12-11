@@ -3,7 +3,6 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   createRoom,
   deleteRoom,
-  getRoom,
   getRoomDeletionCheck,
   getRoomOrder,
   listRooms,
@@ -20,7 +19,6 @@ import { reservationKeys } from './useReservations';
 export const roomKeys = {
   all: ['rooms'] as const,
   list: (filters: RoomListFilters) => ['rooms', 'list', filters] as const,
-  detail: (id: string) => ['rooms', 'detail', id] as const,
   deletionCheck: (id: string) => ['rooms', 'deletion-check', id] as const,
   order: () => ['rooms', 'order'] as const,
 };
@@ -42,14 +40,6 @@ export function useRooms(filters: RoomListFilters = { enabled: true, includeDele
   return useQuery({
     queryKey: roomKeys.list(filters),
     queryFn: () => listRooms(filters),
-  });
-}
-
-export function useRoom(id?: string) {
-  return useQuery({
-    queryKey: roomKeys.detail(id || ''),
-    queryFn: () => getRoom(id || ''),
-    enabled: Boolean(id),
   });
 }
 
@@ -96,9 +86,8 @@ export function useUpdateRoom(id: string) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (payload: RoomPayload) => updateRoom(id, payload),
-    onSuccess: (room) => {
+    onSuccess: () => {
       invalidateRoomReferences(queryClient, id);
-      queryClient.setQueryData(roomKeys.detail(id), room);
     },
   });
 }
@@ -111,7 +100,6 @@ export function useUpdateRoomEnabled() {
     onSuccess: (room) => {
       invalidateRoomLists(queryClient);
       queryClient.invalidateQueries({ queryKey: publicReservationKeys.weeklyRoom(room.id) });
-      queryClient.setQueryData(roomKeys.detail(room.id), room);
     },
   });
 }

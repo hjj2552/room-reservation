@@ -4,6 +4,7 @@ import type { ReservationStatus } from '../api/types';
 import { hexToTint } from '../utils/color';
 import { statusLabels } from '../utils/labels';
 import { defaultSuggestedDurationMinutes } from '../utils/reservationTime';
+import { timetableDateValue } from '../utils/timetable';
 import {
   TIMETABLE_COMPACT_BLOCK_HEIGHT,
   TIMETABLE_GRID_MINUTES,
@@ -26,7 +27,6 @@ import { StatusBadge } from './StatusBadge';
 
 const fallbackOpenTime = '09:00';
 const fallbackCloseTime = '18:00';
-const timetableTimeZone = 'Asia/Seoul';
 const dayLabels = ['월', '화', '수', '목', '금', '토', '일'];
 
 interface ReservationRoomTimetableProps {
@@ -52,17 +52,6 @@ function addDays(date: string, days: number) {
 
 function formatShortDate(date: string) {
   return date.slice(5).replace('-', '/');
-}
-
-function dateTimeToDate(value: string) {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: timetableTimeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).formatToParts(new Date(value));
-  const part = (type: string) => parts.find((item) => item.type === type)?.value || '';
-  return `${part('year')}-${part('month')}-${part('day')}`;
 }
 
 export function ReservationRoomTimetable({
@@ -96,7 +85,7 @@ export function ReservationRoomTimetable({
   const reservationsByDate = useMemo(() => {
     const grouped = new Map<string, TimetableReservation[]>();
     reservations.forEach((reservation) => {
-      const date = dateTimeToDate(reservation.startAt);
+      const date = timetableDateValue(reservation.startAt);
       grouped.set(date, [...(grouped.get(date) || []), reservation]);
     });
     grouped.forEach((items) => items.sort((a, b) => a.startAt.localeCompare(b.startAt)));

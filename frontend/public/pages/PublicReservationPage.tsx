@@ -23,6 +23,7 @@ import {
 import { publicReservationKeys } from '../../shared/hooks/publicReservationKeys';
 import { statusLabels } from '../../shared/utils/labels';
 import { savePublicRequestInput } from '../../shared/utils/publicRequestInput';
+import { timetableDateValue } from '../../shared/utils/timetable';
 import { publicTimetableReturn } from '../utils/publicReservationNavigation';
 import { PublicReservationToast } from '../components/PublicReservationToast';
 import {
@@ -67,17 +68,6 @@ function startOfWeekInputValue(value: string) {
   const diff = day === 0 ? -6 : 1 - day;
   date.setUTCDate(date.getUTCDate() + diff);
   return date.toISOString().slice(0, 10);
-}
-
-function dateInKst(value: string) {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Seoul',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).formatToParts(new Date(value));
-  const part = (type: string) => parts.find((item) => item.type === type)?.value || '';
-  return `${part('year')}-${part('month')}-${part('day')}`;
 }
 
 function toTimetableReservation(reservation: PublicReservationBlock): TimetableReservation {
@@ -136,7 +126,7 @@ export function PublicReservationPage() {
     () =>
       dateWeeklyQueries
         .flatMap((query) => query.data?.reservations || [])
-        .filter((reservation) => dateInKst(reservation.startAt) === selectedDate)
+        .filter((reservation) => timetableDateValue(reservation.startAt) === selectedDate)
         .map(toTimetableReservation),
     [dateWeeklyQueries, selectedDate],
   );

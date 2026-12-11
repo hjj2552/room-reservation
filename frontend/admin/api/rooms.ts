@@ -31,10 +31,6 @@ export function listRooms(filters: RoomListFilters = { enabled: true, includeDel
   );
 }
 
-export function getRoom(roomId: string) {
-  return apiRequest<AdminRoom>(`/api/admin/rooms/${roomId}`);
-}
-
 export function getRoomOrder() {
   return apiRequest<RoomOrderResponse>('/api/admin/rooms/order');
 }
