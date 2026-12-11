@@ -1142,6 +1142,33 @@ test('admin approval inside the general reservation schedule requires inline con
   await expect(page.getByTestId('reservation-approve-modal')).toHaveCount(0);
 });
 
+test.describe('public timetable in a UTC browser', () => {
+  test.use({ timezoneId: 'UTC' });
+
+  test('a Sunday UTC reservation appears on Seoul Monday in both views', async ({ page }) => {
+    const monday = '2026-12-14';
+    const purpose = 'testing-reservation-seoul-monday';
+    await mockReservationApis(page, '2026-12-31', { openTime: '08:00' });
+    await page.route(`**/api/public/rooms/${room.id}/weekly-reservations?weekStart=${monday}`, route => route.fulfill({
+      json: {
+        room, weekStart: monday, weekEnd: '2026-12-20',
+        reservations: [{
+          id: 'testing-reservation-seoul-monday', roomId: room.id, roomName: room.name,
+          purpose, applicantName: 'testing-applicant', status: 'CONFIRMED',
+          startAt: '2026-12-13T23:00:00Z', endAt: '2026-12-13T23:30:00Z',
+        }],
+      },
+    }));
+
+    await page.goto(`/timetable?view=date&date=${monday}`);
+    await expect(page.getByTestId('reservation-timetable-block').filter({ hasText: purpose })).toBeVisible();
+
+    await page.getByTestId('public-timetable-view-room').click();
+    const mondayColumn = page.getByTestId('reservation-room-timetable').getByLabel('월 예약 가능', { exact: true });
+    await expect(mondayColumn.getByTestId('reservation-room-timetable-block').filter({ hasText: purpose })).toBeVisible();
+  });
+});
+
 test('public timetable date queries follow the selected date across view switches and history', async ({ page }) => {
   const weeks = await mockPublicTimetableWeeks(page);
   const dateInput = page.getByTestId('public-timetable-date-input');
@@ -1257,6 +1284,7 @@ async function mockReservationApis(
     reservationDisabledMessage: string | null;
     minReservationMinutes: number;
     maxReservationMinutes: number;
+    openTime: string;
     specialApprovalStartTime: string;
     specialApprovalEndTime: string;
     availableDaysOfWeek: string[];
